@@ -92,11 +92,88 @@ Eviction（失效服务剔除）用来定期在Eureka Server检测失效的服�
 ![](http://nobodyiam.com/images/2016-06-25/eureka-server-evict.png)
 
 
+# 8. How Peer Replicates(如何复制服务列表) #
+在前面的Register、Renew、Cancel接口实现中，我们看到了都会有replicateToPeers操作，这个就是用来做Peer之间的状态同步。
+
+通过这种方式，Service Provider只需要通知到任意一个Eureka Server后就能保证状态会在所有的Eureka Server中得到更新。
+
+具体实现方式其实很简单，就是接收到Service Provider请求的Eureka Server，把请求再次转发到其它的Eureka Server，调用同样的接口，传入同样的参数，除了会在header中标记isReplication=true，从而避免重复的replicate。
+
+# 9.How Peer Nodes are Discovered #
+那大家可能会有疑问，Eureka Server是怎么知道有多少Peer的呢？
+
+Eureka Server在启动后会调用EurekaClientConfig.getEurekaServerServiceUrls来获取所有的Peer节点，并且会定期更新。定期更新频率可以通过eureka.server.peerEurekaNodesUpdateIntervalMs配置。
+
+这个方法的默认实现是从配置文件读取，所以如果Eureka Server节点相对固定的话，可以通过在配置文件中配置来实现。
+
+如果希望能更灵活的控制Eureka Server节点，比如动态扩容/缩容，那么可以override getEurekaServerServiceUrls方法，提供自己的实现，比如我们的项目中会通过数据库读取Eureka Server列表。
+
+具体实现如下图所示：
+![](http://nobodyiam.com/images/2016-06-25/eureka-server-peer-discovery.png)
+
+# 10.How New Peer Initializes #
+最后再来看一下一个新的Eureka Server节点加进来，或者Eureka Server重启后，如何来做初始化，从而能够正常提供服务。
+
+具体实现如下图所示，简而言之就是启动时把自己当做是Service Consumer从其它Peer Eureka获取所有服务的注册信息。然后对每个服务，在自己这里执行Register，isReplication=true，从而完成初始化。
+![](http://nobodyiam.com/images/2016-06-25/eureka-server-peer-init.png)
+
+# 11. Service Provider实现细节 #
+现在来看下Service Provider的实现细节，主要就是Register、Renew、Cancel这3个操作。
+
+## 11.1 Register ##
+
+Service Provider要对外提供服务，一个很重要的步骤就是把自己注册到Eureka Server上。
+
+这部分的实现比较简单，只需要在启动时和实例状态变化时调用Eureka Server的接口注册即可。需要注意的是，需要确保配置eureka.client.registerWithEureka=true。
+![](http://nobodyiam.com/images/2016-06-25/service-provider-register.png)
+
+## 11.2 Renew ##
+Renew操作会在Service Provider端定期发起，用来通知Eureka Server自己还活着。 这里有两个比较重要的配置需要注意一下：
+
+1. eureka.instance.leaseRenewalIntervalInSecondsRenew频率。默认是30秒，也就是每30秒会向Eureka Server发起Renew操作。
+
+2. eureka.instance.leaseExpirationDurationInSeconds服务失效时间。默认是90秒，也就是如果Eureka Server在90秒内没有接收到来自Service Provider的Renew操作，就会把Service Provider剔除。
+
+具体实现如下：
+![](http://nobodyiam.com/images/2016-06-25/service-provider-renew.png)
+
+## 11.3 Cancel ##
+在Service Provider服务shut down的时候，需要及时通知Eureka Server把自己剔除，从而避免客户端调用已经下线的服务。
+
+逻辑本身比较简单，通过对方法标记@PreDestroy，从而在服务shut down的时候会被触发。
+![](http://nobodyiam.com/images/2016-06-25/service-provider-cancel.png)
+
+## 11.4 How Eureka Servers are Discovered ##
+这里大家疑问又来了，Service Provider是怎么知道Eureka Server的地址呢？
+
+其实这部分的主体逻辑和3.3.7 How Peer Nodes are Discovered几乎是一样的。
+
+也是默认从配置文件读取，如果需要更灵活的控制，可以通过override getEurekaServerServiceUrls方法来提供自己的实现。定期更新频率可以通过eureka.client.eurekaServiceUrlPollIntervalSeconds配置。
+
+![](http://nobodyiam.com/images/2016-06-25/client-discover-eureka-server.png)
+
+# 12.Service Consumer实现细节 #
+Service Consumer这块的实现相对就简单一些，因为它只涉及到从Eureka Server获取服务列表和更新服务列表。
+## 12.1 Fetch Service Registries ##
+Service Consumer在启动时会从Eureka Server获取所有服务列表，并在本地缓存。需要注意的是，需要确保配置eureka.client.shouldFetchRegistry=true。
+![](http://nobodyiam.com/images/2016-06-25/service-consumer-fetch-registries.png)
+## 12.2 Update Service Registries ##
+由于在本地有一份缓存，所以需要定期更新，定期更新频率可以通过eureka.client.registryFetchIntervalSeconds配置。
+![](http://nobodyiam.com/images/2016-06-25/service-consumer-update-registries.png)
+
+## 12.3  How Eureka Servers are Discovered ##
+Service Consumer和Service Provider一样，也有一个如何知道Eureka Server地址的问题。
+
+其实由于Service Consumer和Service Provider本质上使用的是同一个Eureka客户端，所以这部分逻辑是一样的，这里就不再赘述了。详细信息见3.4.4节。
+
+
+
 # 参数配置 #
 参数名|说明
 ---|---
 xxxx|应用没有renew（服务续约）的情况服务失效时间，单位秒，客户端配置
 eureka.server.responseCacheAutoExpirationInSeconds|设置时间对象没有被写访问则对象从内存中删除的时间，默认180s，底层构建缓存的时候用到com.netflix.eureka.registry.ResponseCacheImpl.ResponseCacheImpl
+
 
 
 # Eureka Server本地缓存原理 #
@@ -142,6 +219,7 @@ readWriteCacheMap使用guava的缓存框架，具体实例化如下：
 eureka.server.useReadOnlyResponseCache|Eureka Server服务列表是否使用缓存|ResponseCacheImpl.ResponseCacheImpl()，如果设置为true，则会生成一个刷新缓存的任务
 eureka.server.responseCacheAutoExpirationInSeconds|Eureka Server服务列表缓存久未读失效时间|ResponseCacheImpl.ResponseCacheImpl()
 eureka.server.disableTransparentFallbackToOtherRegion|是否获取其他区的服务列表|AbstractInstanceRegistry.getApplications()
+eureka.server.responseCacheUpdateIntervalMs|Eureka Server刷新服务列表缓存时间，默认30s| ResponseCacheImpl#ResponseCacheImpl()
 
 
 # Eureka Server 的坑 #
